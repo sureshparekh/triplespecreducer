@@ -103,4 +103,5 @@ options
 naming
 automation
 cli
+quick
 ```

@@ -5,7 +5,8 @@
 ```text
 tsr                                   the interface
 tsr gui RAW                           the interface, with the raw folder filled in
-tsr organize RAW OUT [--no-simbad]    read the night, write OUT/night.json, print the plan
+tsr organize RAW OUT [--no-simbad] [--bv STAR=B,V ...] [--bv-file FILE]
+                                     read the night, write OUT/night.json, print the plan
 tsr reduce OUT [SOURCE ...]           run the steps (all science targets by default)
       --steps flat,wavecal,extract,combine,telluric,merge[,clean]
       --force                         redo steps whose products exist
@@ -14,6 +15,9 @@ tsr reduce OUT [SOURCE ...]           run the steps (all science targets by defa
       --combine-images                average the pairs into one image first
       --options FILE.json             any Options fields, e.g. {"apradius": 1.2}
 tsr products OUT SOURCE               every file made for SOURCE
+tsr list [RAW]                        the sources in a folder (default: this one), from the headers
+tsr quick [RAW] [OUT]                 a quick look: reduce, picture, summarise; each look in its own
+                                      folder, RAW/tsr_quick/<date>_<time>_<targets> (see Quick look)
 ```
 
 A step is skipped when its product exists, so `tsr reduce` can be stopped and started again;
@@ -22,6 +26,8 @@ A step is skipped when its product exists, so `tsr reduce` can be stopped and st
 A target that fails at some step does not stop the others: the run carries on, prints a
 summary of what did not finish and why, and `tsr reduce` then exits with status 1 (0 when
 everything finished). `Reducer.failures` holds the same in Python.
+
+`tsr quick` is described on its own page: [Quick look at the telescope](quick.md).
 
 ## In Python
 

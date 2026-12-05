@@ -1,7 +1,10 @@
 # Every option
 
 `triplespec_reducer.pipeline.Options` holds every setting; the interface edits the same
-object and `tsr reduce --options file.json` reads one. The IDL column gives the panel field or
+object and `tsr reduce --options file.json` reads one. These are the night's settings; a
+target's own, under `settings` in its entry of `night.json` (for instance
+`{"psfradius": 4.0, "apradius": 2.0}`), override them for that target alone (see
+[How the night is organized](automation.md)). The IDL column gives the panel field or
 instrument-file keyword it corresponds to. Defaults are the IDL tool's, with the TripleSpec
 instrument file (`ts4_soar.dat`), unless the column says otherwise; options marked
 **not in IDL** do something the IDL tool cannot, and their results have no IDL counterpart.
@@ -62,13 +65,18 @@ TS4_SOAR instrument file ("0 0"); the frames are read as the TS4 module reads th
 |---|---|---|---|
 | `scale_spectra` | on, as in the tutorial | Scale Spectra | bring the spectra to a common level |
 | `scale_mode`, `scale_spectrum` | Median | Scale to: Median / Spectrum | the reference: the median spectrum, or one chosen spectrum |
-| `scaleorder`, `scale_range` | 5, the middle 80% | Scale Order, 's' region | where the factors are measured |
+| `scaleorder`, `scale_range` | 5, the middle 80% | Scale Order, 's' region | where the factors are measured; `"auto"`: the longest stretch of the order's middle 80% where ATRAN stays above 90%, the region one would drag over (on the SO-SMARTY night it finds 1.204–1.264 µm in order 5 where the observer chose 1.204–1.266) |
 | `prune` | none | Prune (XMC_MASKSPEC) | per source: spectra left out of one order, wavelength ranges masked |
 | `statistic` | Robust Weighted Mean | Combination Statistic | one of nine |
 | `combthresh` | 8 | Robust Threshold | |
 | `correct_shapes` | off | Correct Spectral Shape | match the spectra's continuum shapes first (not done for apertures that are not combined, as in IDL) |
 | `combine_apertures` | off | Combine Apertures | all apertures into one |
 | `combine_basic` | off | `/BASIC` | the shorter header |
+| `flag_colour` | 10% | — (**not in IDL**) | note an exposure whose colour departs from the others' by more: each order's level against the scale order's, compared with the median exposure. Slit losses that change with seeing and guiding cause it; the spreads are logged (`colours`, `colour_spread`) |
+| `drop_colour` | none | — (**not in IDL**) | leave such exposures out above this many per cent (at least two are kept); in IDL one deselects them by eye |
+| `leave_out` | none | the spectra deselected by hand | frame numbers whose spectra are not combined; their frames are still extracted, as the sky of their pair |
+| `drop_faint` | none | — (**not in IDL**) | leave out an exposure fainter than the brightest by more than this many per cent, in the scale order: light lost at the slit (seeing, guiding, cloud). Each exposure's level against the brightest is logged (`levels`) |
+| `scale_to_brightest` | off | — (**not in IDL**) | scale the exposures to the brightest one instead of their median, since slit losses only lower the flux |
 
 ## Telluric correction (`xtellcor`, `xtellcor_basic`, `xtellcor_finish`)
 
@@ -83,6 +91,8 @@ TS4_SOAR instrument file ("0 0"); the frames are read as the TS4 module reads th
 | `shift_regions`, `find_shift` | from ATRAN, on | 's' region | per order and aperture |
 | `units` | ergs s⁻¹ cm⁻² Å⁻¹ | Units | or erg/s/cm²/Hz, W/m²/µm, W/m²/Hz, Jy |
 | `propstdunc` | on | — | propagate the standard's uncertainty; IDL always does |
+| `scale_lines` | `kernel` | Scale Lines | the depth of the Vega model's H I lines: every line at the kernel's scale, where XTELLCOR starts; `auto`: *Estimate Scale* on each line other than the kernel's whose surroundings (the line's window, 0.25% of its wavelength, and as much again each side) the model atmosphere leaves above 95%; an estimate is kept only within 0.5–1.5 and when it makes the telluric spectrum over the window at least 20% smoother. The scales are logged |
+| `tell_power` | none | — (**not in IDL**) | the telluric absorption raised to a power before dividing, for a standard at another airmass (Beer's law: lines deepen as a power of the airmass). A number; `airmass` (X target / X standard); or `auto`, per order the power in 0.5–2 that leaves the target smoothest where the atmosphere absorbs, kept only when 3% smoother. The smooth part of the correction is left alone. Logged and written to the headers (`TPOWnn`) |
 | `telluric_model` | off | Model | also write `<source>_tc_modVega.fits` |
 | `basic_standards` | none | `xtellcor_basic` | per standard that is not an A0 V star: divide by it, and restore the continuum with a blackbody (`temp`, `restore`) scaled to its V |
 | `telluric_from` | none | `xtellcor_finish` | per target: apply a telluric spectrum written before |

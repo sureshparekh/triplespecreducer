@@ -20,7 +20,10 @@ def n(tmp_path_factory):
 
 def test_frames(n):
     assert len(n.flats_on) == 50 and n.flats_on[0] == "SPEC_DFLAT_0002.fits"
-    assert len(n.flats_off) == 52 and len(n.arcs) == 12
+    # 12 arc frames: 6 of the hollow-cathode lamp lit, 6 with it off (COMPLAMP none), set aside
+    assert len(n.flats_off) == 52 and len(n.arcs) == 6
+    assert all(n.frame(a).lamp == "Hollow" for a in n.arcs)
+    assert sum("lamp off" in n.frame(f).note for f in n.ignored) == 6
     ign = {f: n.frame(f).note for f in n.ignored}
     assert "SPEC_141Tau_0001.fits" in ign
     for t in ("t20-21.fits", "t133-137.fits", "t168-169.fits", "t198-197.fits"):

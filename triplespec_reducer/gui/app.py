@@ -18,6 +18,7 @@ that shows what the step is working on.
 import json
 import os
 import sys
+from dataclasses import replace
 
 import numpy as np
 
@@ -38,7 +39,7 @@ from triplespec_reducer.gui.stage import Stage
 from triplespec_reducer.gui.worker import Job
 
 from triplespec_reducer import night as NT
-from triplespec_reducer.pipeline import Reducer, Options
+from triplespec_reducer.pipeline import Reducer, Options, STEP_FIELDS
 
 APP_NAME = "TripleSpec Reducer"
 ORG = "SOAR TripleSpec Reducer"
@@ -350,6 +351,11 @@ class TSR(QMainWindow):
         self.cb_simbad = QCheckBox("Look up the standards' B, V and type on SIMBAD")
         self.cb_simbad.setChecked(True)
         self._h(f, "night.simbad", self.cb_simbad)
+        self.ed_bvfile = QLineEdit()
+        self.ed_bvfile.setPlaceholderText("optional: a text file of 'STAR  B  V' lines")
+        b3 = button("Browse", "Ghost")
+        b3.clicked.connect(self._browse_bvfile)
+        self._h(f, "night.bvfile", row(self.ed_bvfile, b3, stretch={0: 1}))
         self.btn_read = button("Read the night", tip="Read every header and propose the plan")
         self.btn_read.clicked.connect(self._read_night)
         self.btn_loadplan = button("Open a saved plan", "Ghost")
@@ -401,6 +407,13 @@ class TSR(QMainWindow):
                 self.ed_out.setText(os.path.join(os.path.dirname(os.path.dirname(os.path.normpath(d))),
                                                  "reduced", base))
 
+    def _browse_bvfile(self):
+        p, _ = QFileDialog.getOpenFileName(self, "Choose a list of standards",
+                                           self.ed_bvfile.text() or os.getcwd(),
+                                           "Text (*.txt *.dat *.csv *.list);;All files (*)")
+        if p:
+            self.ed_bvfile.setText(p)
+
     def _read_night(self):
         raw, out = self.ed_raw.text().strip(), self.ed_out.text().strip()
         if not os.path.isdir(raw):
@@ -411,9 +424,17 @@ class TSR(QMainWindow):
                                os.path.basename(os.path.normpath(raw)))
             self.ed_out.setText(out)
         lookup = self.cb_simbad.isChecked()
+        listed = {}
+        bvfile = self.ed_bvfile.text().strip()
+        if bvfile:
+            try:
+                listed = NT.read_standards(bvfile)
+            except (OSError, ValueError) as e:
+                QMessageBox.warning(self, APP_NAME, f"The list of standards could not be read:\n{e}")
+                return
 
         def work(say):
-            return NT.organize(raw, out, lookup=lookup, progress=say)
+            return NT.organize(raw, out, lookup=lookup, progress=say, standards=listed)
 
         self.run_job(work, self._night_ready, label="reading the headers")
 
@@ -926,6 +947,9 @@ class TSR(QMainWindow):
         self._h(act.form, "ex.nowavecal", self.cb_nowc)
         self.sp_bdpix = spin(1, 50, self.opts.bdpixthresh, 0.5, 1, "Bad Pix Thresh (sigma)")
         self._h(act.form, "ex.bdpix", self.sp_bdpix)
+        self.cb_ex_own = QCheckBox()
+        self._h(act.form, "ex.own", self.cb_ex_own)
+        act.form.addRow(self._own_row("extract"))
         b1 = button("Preview the first pair", "Ghost", "Profiles and apertures, nothing written")
         b1.clicked.connect(self._ex_preview)
         b2 = button("Extract every pair")
@@ -989,6 +1013,7 @@ class TSR(QMainWindow):
         if not self.night or not self.cb_ex_src.currentText():
             return
         s = self.night.seq(self.cb_ex_src.currentText())
+        self._show_own("extract")
         self.lbl_ex.setText(wrapped(f"{s.source} source, {s.pattern}; {len(s.pairs)} pairs: "
                             + ", ".join(f"{a[-9:-5]}-{b[-9:-5]}" for a, b in s.pairs[:10])
                             + (" ..." if len(s.pairs) > 10 else "")
@@ -1053,8 +1078,11 @@ class TSR(QMainWindow):
         if not self.night:
             return
         name = self.cb_ex_src.currentText()
+        before = replace(self.opts)
         if self._ex_opts_checked() is None:
             return
+        if self.cb_ex_own.isChecked():
+            self._keep_own(name, "extract", before)
 
         def work(say):
             r = self._reducer()
@@ -1125,15 +1153,67 @@ class TSR(QMainWindow):
         self.lst_cb = QListWidget()
         self.lst_cb.setMinimumHeight(160)
         self._h(f, "cb.spectra", self.lst_cb)
+        self.cb_cb_own = QCheckBox()
+        self._h(f, "cb.own", self.cb_cb_own)
+        f.addRow(self._own_row("combine"))
         b = button("Combine")
         b.clicked.connect(self._cb_run)
         f.addRow("", row(b, None))
         page.add(p)
 
+    # ------------------------------------------------ a target's own settings
+    def _own_row(self, step):
+        """The line naming a target's own settings for `step`, with Clear."""
+        lbl = caption("")
+        b = button("Clear", "Ghost", "Forget this target's own settings; it takes the night's again")
+        b.clicked.connect(lambda: self._clear_own(step))
+        self._own = getattr(self, "_own", {})
+        self._own[step] = (lbl, b)
+        w = row(lbl, b, stretch={0: 1})
+        b.setVisible(False)
+        return w
+
+    def _own_source(self, step):
+        cb = {"extract": self.cb_ex_src, "combine": self.cb_cb_src}[step]
+        return cb.currentText()
+
+    def _show_own(self, step):
+        if not self.night or step not in getattr(self, "_own", {}):
+            return
+        lbl, b = self._own[step]
+        name = self._own_source(step)
+        try:
+            mine = {k: v for k, v in self.night.seq(name).settings.items() if k in STEP_FIELDS[step]}
+        except StopIteration:
+            mine = {}
+        lbl.setText(wrapped(f"{name} has its own settings: " + ", ".join(f"{k} {v}" for k, v in mine.items()))
+                    if mine else "")
+        b.setVisible(bool(mine))
+
+    def _keep_own(self, name, step, before):
+        """What the controls changed for `step`, kept for target `name`; the night's settings stay as they were."""
+        s = self.night.seq(name)
+        changed = {k: getattr(self.opts, k) for k in STEP_FIELDS[step]
+                   if getattr(self.opts, k) != getattr(before, k)}
+        s.settings = {**(s.settings or {}), **changed}
+        for k in STEP_FIELDS[step]:
+            setattr(self.opts, k, getattr(before, k))
+        self.night.save()
+        self._show_own(step)
+
+    def _clear_own(self, step):
+        if not self.night:
+            return
+        s = self.night.seq(self._own_source(step))
+        s.settings = {k: v for k, v in (s.settings or {}).items() if k not in STEP_FIELDS[step]}
+        self.night.save()
+        self._show_own(step)
+
     def _cb_source_changed(self, *_):
         if not self.night or not self.cb_cb_src.currentText():
             return
         name = self.cb_cb_src.currentText()
+        self._show_own("combine")
         self.lst_cb.clear()
         r = Reducer(self.night, self.opts)
         for pth in r.spectra(name):
@@ -1162,6 +1242,7 @@ class TSR(QMainWindow):
         if not self.night:
             return
         name = self.cb_cb_src.currentText()
+        before = replace(self.opts)
         o = self.opts
         o.scaleorder = int(self.cb_scaleorder.currentText())
         o.statistic = self.cb_stat.currentText()
@@ -1181,6 +1262,9 @@ class TSR(QMainWindow):
             return
         keep = [self.lst_cb.item(i).text() for i in range(self.lst_cb.count())
                 if self.lst_cb.item(i).checkState() == Qt.Checked]
+        if self.cb_cb_own.isChecked():
+            self._keep_own(name, "combine", before)
+        o = replace(self.opts)
 
         def work(say):
             r = Reducer(self.night, o, force=True)
@@ -1363,19 +1447,25 @@ class TSR(QMainWindow):
         d = std.airmass - sci.airmass
         self.lbl_tc_am.setText(wrapped(f"std airmass {std.airmass:.3f}, target {sci.airmass:.3f}, "
                                f"difference {d:+.3f}" + ("  (more than 0.1: xtellcor would warn)" if abs(d) > 0.1 else "")
-                               + (f"   {std.sptype}" if std.sptype else "")))
+                               + (f"   {std.sptype}" if std.sptype else "")
+                               + f";  {NT.sky_separation(sci, std):.0f} degrees apart on the sky"
+                               + ("\n" + Reducer(self.night, self.opts).flux_mismatch(sci.name, std.name)
+                                  if Reducer(self.night, self.opts).flux_mismatch(sci.name, std.name) else "")))
 
     def _tc_lookup(self):
         if not self.night:
             return
         std = self.night.seq(self.cb_tc_std.currentText())
         r = NT.lookup_standard(std.object)
-        if r:
+        if isinstance(r, dict):
             std.bmag, std.vmag, std.sptype = r["B"], r["V"], r["sptype"]
             self._tc_std_changed()
             self._fill_night()
+        elif r == "unreachable":
+            QMessageBox.information(self, APP_NAME, "SIMBAD could not be reached; type B and V.")
         else:
-            QMessageBox.information(self, APP_NAME, f"SIMBAD did not answer for {std.object}; type B and V.")
+            QMessageBox.information(self, APP_NAME, f"SIMBAD does not know {NT.star_id(std.object)}; "
+                                    "type B and V.")
 
     def _tc_load(self):
         if not self.night:
@@ -1684,6 +1774,9 @@ class TSR(QMainWindow):
             except ValueError:
                 pass
         T.corrected(st, propstdunc=self.opts.propstdunc)
+        mismatch = Reducer(self.night, self.opts).flux_mismatch(name, std.name)
+        if mismatch:
+            QMessageBox.information(self, APP_NAME, mismatch)
         model = self.cb_tcmodel.isChecked()
         T.write(self.night.path(name, "tc"), st, tellpath=self.night.path(name, "tellspec"),
                 std_name=std.object, model=model, vegapath=self.night.path(name, "tc_modVega") if model else None)

@@ -3,8 +3,8 @@
 TripleSpec Reducer needs Python 3.10 or newer. It does **not** need IDL.
 
 ```bash
-git clone <repository> triplespec-reducer      # or copy the folder
-cd triplespec-reducer
+git clone https://github.com/sureshparekh/triplespecreducer
+cd triplespecreducer
 python -m venv .venv
 source .venv/bin/activate
 pip install -e .

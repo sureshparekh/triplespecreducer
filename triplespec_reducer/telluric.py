@@ -724,6 +724,99 @@ def corrected(st, propstdunc=True, shifts=None):
     return out
 
 
+
+# ------------------------------------------------------------- depth power (not in Spextool)
+
+def _hp(y, width=31):
+    """log(y) minus its running median: the narrow structure, in fractions."""
+    from scipy.ndimage import median_filter
+    ly = np.log(np.clip(y, 1e-37, None))
+    return ly - median_filter(ly, width, mode="nearest")
+
+
+def depth_power(wave, tell, error, awave, atrans, beta, clear=0.98):
+    """
+    Not in Spextool: a telluric correction spectrum whose absorption is raised
+    to the power `beta`.
+
+    A correction spectrum is a smooth response divided by the atmosphere's
+    transmission T. By Beer's law T = exp(-tau X), so a standard observed at
+    another airmass X, or through another column of water, has lines too
+    deep or too shallow by a power: T_target ~ T_standard ** (X_t / X_s).
+    The smooth part is followed through the points where the model
+    atmosphere (`awave`, `atrans`, at the instrument's resolution) is above
+    `clear`, and only the rest is raised to `beta`. It is approximate: Beer's
+    law holds line by line, before the spectrograph blurs the lines.
+    Returns (tell, error, continuum) with NaN where the input is.
+    """
+    from scipy.ndimage import median_filter
+    w = np.asarray(wave, dtype=float)
+    t = np.asarray(tell, dtype=float)
+    e = np.asarray(error, dtype=float)
+    ok = np.isfinite(w) & np.isfinite(t) & (t > 0)
+    a = np.interp(w, awave, atrans)
+    m = ok & (a > clear)
+    out_t, out_e = t.copy(), e.copy()
+    if m.sum() < 20 or beta == 1:
+        return out_t, out_e, None
+    o = np.argsort(w[m])
+    xs, ys = w[m][o], median_filter(t[m][o], 15, mode="nearest")
+    cont = np.full_like(t, np.nan)
+    cont[ok] = np.interp(w[ok], xs, ys)
+    r = t[ok] / cont[ok]
+    out_t[ok] = cont[ok] * r ** beta
+    out_e[ok] = np.abs(beta) * (out_t[ok] / t[ok]) * e[ok]
+    return out_t, out_e, cont
+
+
+def apply_depth_power(st, betas):
+    """Set st['tellspec'] to the original correction with each order's power (order -> beta)."""
+    if "tellspec0" not in st:
+        st["tellspec0"] = st["tellspec"].copy()
+    tell = st["tellspec0"].copy()
+    for n, o in enumerate(st["objorders"]):
+        b = betas.get(o, 1.0)
+        if b != 1.0:
+            tell[n, 1], tell[n, 2], _ = depth_power(tell[n, 0], tell[n, 1], tell[n, 2],
+                                                    st["awave"], st["atrans"], b)
+    st["tellspec"] = tell
+    return tell
+
+
+def best_depth_power(st, order, aperture=1, betas=np.arange(0.5, 2.0001, 0.025), lo=0.3, hi=0.97):
+    """
+    Not in Spextool: the power (see depth_power) that leaves the corrected
+    object smoothest where the atmosphere absorbs between `lo` and `hi`, its
+    shift as now set. Returns (beta, rms at beta, rms at 1), or None when the
+    order has too little such absorption.
+    """
+    n = st["objorders"].index(order)
+    k = n * st["objnaps"] + (aperture - 1)
+    obj = st["obj"]["spec"][k]
+    t0 = st.get("tellspec0", st["tellspec"])[n]
+    a = np.interp(obj[0], st["awave"], st["atrans"])
+    x = np.arange(obj.shape[1], dtype=np.float32)
+    sh = st["shift"][n, aperture - 1]
+
+    def rms(b):
+        tf, _, _ = depth_power(t0[0], t0[1], t0[2], st["awave"], st["atrans"], b)
+        good = np.isfinite(t0[0]) & np.isfinite(tf)
+        nf, _ = interpspec(t0[0][good], tf[good], obj[0])
+        nf, _ = interpspec(x + sh, nf, x)
+        c = nf * obj[1]
+        z = np.isfinite(c) & (c > 0) & (a > lo) & (a < hi)
+        if z.sum() < 30:
+            return None
+        h = _hp(np.where(np.isfinite(c) & (c > 0), c, np.nanmedian(c)))
+        return float(np.std(h[z]))
+
+    r1 = rms(1.0)
+    if r1 is None:
+        return None
+    vals = [(rms(float(b)), float(b)) for b in betas]
+    best = min(vals, key=lambda v: v[0])
+    return round(best[1], 3), best[0], r1
+
 _ANG = "!5!sA!r!u!9 %!5!n"
 NYTITLE = {                                  # XTELLCOR_CHANGEUNITS
     "ergs s-1 cm-2 A-1": "!5f!D!7k!N!5 (ergs s!E-1!N cm!E-2!N " + _ANG + "!E-1!N",

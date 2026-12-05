@@ -210,10 +210,18 @@ FIELDS = {
                 "(sourcename_step.fits), so everything made for one object sorts together."),
     "night.simbad": dict(
         label="Look up the standards' B, V and type on SIMBAD",
-        caption="Needs the internet; without it, type B and V in the table.",
+        caption="Needs the internet; without it, give a list of standards or type B and V in the table.",
         details="The B and V magnitudes of the A0 V standard set the absolute flux scale of the "
                 "corrected spectrum, and the spectral type is checked (the method assumes an "
-                "A0 V star)."),
+                "A0 V star). Every star found is remembered (~/.triplespec_reducer/simbad.json), "
+                "so it is found again without the internet."),
+    "night.bvfile": dict(
+        label="List of standards",
+        caption="Optional: your stars' B and V, used before, and instead of, SIMBAD.",
+        details="A text file with one star per line: name, B, V and, optionally, the spectral "
+                "type ('HD210501  7.74  7.73  A0V'); '#' starts a comment. Stars in the list are "
+                "not looked up; the others are, if the box above is ticked. Useful at the "
+                "telescope without the internet, or to use values other than SIMBAD's."),
     # ------------------------------------------------------------ 2. calibrate
     "cal.flatfield": dict(
         label="Divide the images by the flat",
@@ -423,6 +431,22 @@ FIELDS = {
         label="Source",
         caption="The target whose spectra are combined.",
         details="All the spectra extracted for this target are listed below."),
+    "cb.own": dict(
+        label="Only for this target",
+        caption="Keep these combine settings for this target alone; the others keep the night's.",
+        default="off",
+        details="In the IDL tool each XCOMBSPEC run is set up anew, so one target can be scaled on "
+                "another order or range. Ticked, what you changed here is stored with the target in "
+                "the plan (night.json), and Reduce everything uses it again; Clear forgets it."),
+    "ex.own": dict(
+        label="Only for this target",
+        caption="Keep these extraction settings for this target alone; the others keep the night's.",
+        default="off",
+        details="In the IDL tool every extraction is set up anew, so a standard can be extracted with "
+                "a wider PSF radius than another target. Ticked, what you changed here is stored with "
+                "the target in the plan (night.json), and Reduce everything uses it again; Clear "
+                "forgets it. A target and its standard should be extracted alike: the telluric step "
+                "warns when the settings that decide the flux differ."),
     "cb.scaleorder": dict(
         label="Scale on order",
         caption="The order whose median level sets the scale factors.",

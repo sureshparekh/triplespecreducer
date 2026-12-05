@@ -23,3 +23,7 @@ video/models/
 video/build/
 video/film/.vite/
 video/film/public/tutorial/rec
+
+# SO-SMARTY data: raw frames and reference reductions, never committed
+SO-SMARTY/
+luisexamples/

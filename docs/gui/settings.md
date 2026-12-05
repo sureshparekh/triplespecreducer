@@ -10,7 +10,8 @@ A TripleSpec night is a few hundred frames: lamp flats with the lamp on and off,
 |---|---|---|
 | **Raw frames** | The folder of the night's raw FITS files. It is only read. Every SPEC_*.fits file in this folder is read for its header. Nothing in it is written, moved or renamed, so there is no need to make a copy first. | — |
 | **Output** | Where everything is written: cal/ for calibrations, proc/ for spectra. The plan (night.json), the calibration files (cal/), every spectrum (proc/) and the log of every step (qa/) go here. Each file is named after its target (sourcename_step.fits), so everything made for one object sorts together. | — |
-| **Look up the standards' B, V and type on SIMBAD** | Needs the internet; without it, type B and V in the table. The B and V magnitudes of the A0 V standard set the absolute flux scale of the corrected spectrum, and the spectral type is checked (the method assumes an A0 V star). | — |
+| **Look up the standards' B, V and type on SIMBAD** | Needs the internet; without it, give a list of standards or type B and V in the table. The B and V magnitudes of the A0 V standard set the absolute flux scale of the corrected spectrum, and the spectral type is checked (the method assumes an A0 V star). Every star found is remembered (~/.triplespec_reducer/simbad.json), so it is found again without the internet. | — |
+| **List of standards** | Optional: your stars' B and V, used before, and instead of, SIMBAD. A text file with one star per line: name, B, V and, optionally, the spectral type ('HD210501  7.74  7.73  A0V'); '#' starts a comment. Stars in the list are not looked up; the others are, if the box above is ticked. Useful at the telescope without the internet, or to use values other than SIMBAD's. | — |
 
 *Reproduces:* xspextool's file lists, typed by hand in the IDL tool; here read from the headers.
 
@@ -64,6 +65,7 @@ The infrared sky is bright and variable; it is removed by nodding the target bet
 | **Background** | Regions in arcsec, e.g. 2-6, 32-36. Background regions for an extended source (see the option below). | — |
 | **Degree** | Polynomial degree of the background fit. Used only when the background is subtracted. | — |
 | **Subtract the background** | Off gives the IDL tool's results, which never subtract it. In the IDL tool the extended-source background regions are drawn but the background is never subtracted. Off matches the IDL results; on fits and removes it as for point sources. For object-sky nodding the sky is already removed by the subtraction. | off |
+| **Only for this target** | Keep these extraction settings for this target alone; the others keep the night's. In the IDL tool every extraction is set up anew, so a standard can be extracted with a wider PSF radius than another target. Ticked, what you changed here is stored with the target in the plan (night.json), and Reduce everything uses it again; Clear forgets it. A target and its standard should be extracted alike: the telluric step warns when the settings that decide the flux differ. | off |
 
 *Reproduces:* xspextool's extraction ('Do All Steps': profiles, apertures, trace, extraction; Cushing, Vacca & Rayner 2004).
 
@@ -74,6 +76,7 @@ A target observed in many pairs gives many spectra; they are combined into one w
 | Setting | What it does | Default |
 |---|---|---|
 | **Source** | The target whose spectra are combined. All the spectra extracted for this target are listed below. | — |
+| **Only for this target** | Keep these combine settings for this target alone; the others keep the night's. In the IDL tool each XCOMBSPEC run is set up anew, so one target can be scaled on another order or range. Ticked, what you changed here is stored with the target in the plan (night.json), and Reduce everything uses it again; Clear forgets it. | off |
 | **Scale on order** | The order whose median level sets the scale factors. Pick an order with good signal and little telluric absorption; the tutorial uses 4 or 5. | 5 |
 | **Scale the spectra** | Bring the spectra to a common level before combining (XCOMBSPEC 'Scale Spectra'). Off combines them as extracted, as XCOMBSPEC does when Scale is never pressed; the history then says nothing about scaling. | on, as in the tutorial |
 | **Scale to** | The median spectrum, or one chosen spectrum (its number in the list). XMC_SCALESPEC's 'Scale to'. The reference spectrum must not be left out. | Median |

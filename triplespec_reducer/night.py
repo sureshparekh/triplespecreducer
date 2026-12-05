@@ -12,6 +12,11 @@ Rules, taken from the tutorial and the headers:
 
   frames      OBSTYPE/OBJECT: Dflat + DFLAT_ON / DFLAT_OFF, Calibration +
               arc, Object. Anything else (focus, tests) is set aside.
+  arcs        TS4's arc line list is the CuHeAr hollow-cathode lamp's: when
+              the headers name the lamp (COMPLAMP), only arcs of that lamp
+              are used; frames with the lamp off or another lamp (Hg-Ar) are
+              set aside with a note, as XSPEXTOOL takes the median of every
+              arc it is given.
   sequences   consecutive Object frames with one OBJECT name.
   nod         offsets of each frame from the first, from RA/DEC. Positions
               within the slit length of each other are an along-slit nod
@@ -20,11 +25,15 @@ Rules, taken from the tutorial and the headers:
               leaves out frame 432. A position farther than the slit is
               sky: an extended source, each object frame paired with the
               nearest sky frame in time (433-434, 435-434 in the tutorial).
-  standards   HD/HIP/HR/BD names or exposures of 30 s or less.
+  standards   names marked A0V (A0V_HIP2731) and the same star under its
+              catalogue name (HIP2731); on a night with no such mark, HD/HIP/
+              HR/BD names or exposures of 30 s or less.
   wavecal     a science sequence of long exposures is calibrated on its own
               OH lines ("Sky"); a standard uses the nearest science
-              target's; with no long exposures at all, the arcs.
-  telluric    for each target, the standard nearest in airmass, then time.
+              target's within an hour; anything else, the arcs.
+  telluric    for each target, among the standards within 30 degrees on the
+              sky, the nearest in time within 0.1 airmass, else the nearest
+              in airmass.
 """
 
 import datetime as _dt
@@ -40,6 +49,16 @@ from astropy.io import fits
 SLIT_LENGTH = 38.0          # arcsec, XD.dat SLITH_ARC
 SAME_POSITION = 2.0         # arcsec: two pointings closer than this are one
 STANDARD_NAME = re.compile(r"^(HD|HIP|HR|BD|SAO|TYC|GSC|2MASS)[\s_-]*\d", re.I)
+A0V_MARK = re.compile(r"(?<![A-Z0-9])A0[\s_-]?V(?![A-Z0-9])", re.I)
+ARC_LAMPS = ("HOLLOW", "CUHEAR", "CU-HE-AR", "CU_HE_AR")     # the lamp of TS4's Arll.dat
+SKY_WINDOW = 1.0 / 24       # days: another target's sky lines are used within an hour
+SKY_NEAR = 30.0             # degrees: a telluric standard this close on the sky is preferred
+
+
+def star_id(name):
+    """The star an OBJECT names, without an A0V mark: 'A0V_HIP2731' and 'HIP 2731' -> 'HIP2731'."""
+    s = A0V_MARK.sub(" ", str(name))
+    return re.sub(r"[^A-Z0-9+\-.]", "", s.upper())
 
 
 def safe_name(name):
@@ -72,6 +91,7 @@ class Frame:
     time: str
     kind: str = ""              # flat_on, flat_off, arc, object, ignored
     note: str = ""
+    lamp: str = ""              # COMPLAMP, for arcs
 
     @property
     def mjd(self):
@@ -92,10 +112,15 @@ def read_frame(path):
     fr = Frame(path=os.path.abspath(path), name=base, number=number, prefix=prefix,
                object=str(h.get("OBJECT", "")).strip(), obstype=str(h.get("OBSTYPE", "")).strip(),
                exptime=float(h.get("EXPTIME", 0) or 0), airmass=float(h.get("AIRMASS", 0) or 0),
-               ra=ra, dec=dec, time=str(h.get("DATE-OBS", "1970-01-01T00:00:00")))
+               ra=ra, dec=dec, time=str(h.get("DATE-OBS", "1970-01-01T00:00:00")),
+               lamp=str(h.get("COMPLAMP", "")).strip())
     # A raw frame is the file the instrument wrote: its FILENAME is its own
     # name. A renamed copy or a derived image (t20-21.fits, an A-B made at
     # the telescope, still carries the first frame's FILENAME) is not.
+    if int(h.get("NAXIS", 2) or 0) != 2:        # a reduced spectrum (orders x columns x pixels), not a frame
+        fr.kind = "ignored"
+        fr.note = "not a raw frame: a reduced product"
+        return fr
     recorded = str(h.get("FILENAME", base)).strip()
     if recorded and recorded != base and recorded + ".fz" != base and recorded + ".gz" != base:
         fr.kind = "ignored"
@@ -146,6 +171,7 @@ class Sequence:
     vmag: float = float("nan")
     sptype: str = ""
     notes: list = field(default_factory=list)
+    settings: dict = field(default_factory=dict)   # this target's own Options (pipeline.py)
 
 
 def _cluster(frames):
@@ -201,8 +227,8 @@ def analyse_sequence(frames):
             i += 2
         else:
             skipped.append(names[i])
-            notes.append(f"{names[i]} is at the same position as {names[i + 1]}; left out, "
-                         "as frame 432 is in the tutorial.")
+            notes.append(f"{names[i]} is at the same position as {names[i + 1]}, so it has no "
+                         "partner at the other position; left out.")
             i += 1
     if i == len(frames) - 1:
         skipped.append(names[i])
@@ -303,36 +329,126 @@ class Night:
 
 
 def lookup_standard(name, cache_path=None):
-    """B, V and spectral type from SIMBAD, remembered between runs."""
+    """
+    B, V and spectral type from SIMBAD, remembered between runs: a dict, or
+    None when SIMBAD does not know the star, or 'unreachable' when no
+    SIMBAD server answered. An A0V mark in the name is not part of the
+    star's name ('A0V_HIP102633' is looked up as 'HIP 102633').
+    """
     cache_path = cache_path or os.path.join(os.path.expanduser("~"), ".triplespec_reducer",
                                             "simbad.json")
     cache = {}
     if os.path.exists(cache_path):
         with open(cache_path) as fh:
             cache = json.load(fh)
-    key = re.sub(r"\s+", "", name.upper())
+    key = star_id(name)
     if key in cache:
         return cache[key]
+    query = re.sub(r"^(HD|HIP|HR|BD|SAO|TYC|GSC|2MASS)[_-]?", r"\1 ", key)
     try:
         import warnings
-        from astroquery.simbad import Simbad
-        s = Simbad()
-        s.TIMEOUT = 20
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore")
-            s.add_votable_fields("B", "V", "sp_type")
-            t = s.query_object(re.sub(r"^(HD|HIP|HR)[_-]?", r"\1 ", name, flags=re.I))
-        if t is None or len(t) == 0:
-            return None
-        r = dict(B=float(t["B"][0]), V=float(t["V"][0]), sptype=str(t["sp_type"][0]),
-                 simbad=str(t["main_id"][0]))
-    except Exception:
+        from astroquery.simbad import Simbad, conf
+        servers = list(dict.fromkeys([conf.server] + list(getattr(conf, "servers_list", []))))
+    except ImportError:
+        return "unreachable"
+    t = None
+    for server in servers:                  # the Strasbourg server, then its mirror
+        try:
+            sb = Simbad()
+            sb.server = server
+            sb.TIMEOUT = 20
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                sb.add_votable_fields("B", "V", "sp_type")
+                t = sb.query_object(query)
+            break
+        except Exception:
+            continue
+    else:
+        return "unreachable"
+    if t is None or len(t) == 0:
+        return None
+    cols = {c.lower(): c for c in t.colnames}
+    try:
+        r = dict(B=float(t[cols["b"]][0]), V=float(t[cols["v"]][0]),
+                 sptype=str(t[cols.get("sp_type", "sp_type")][0]), simbad=str(t[cols["main_id"]][0]))
+    except (KeyError, ValueError, TypeError):
+        return None
+    if not (np.isfinite(r["B"]) and np.isfinite(r["V"])):
         return None
     cache[key] = r
     os.makedirs(os.path.dirname(cache_path), exist_ok=True)
     with open(cache_path, "w") as fh:
         json.dump(cache, fh, indent=1)
     return r
+
+
+def choose_arcs(arcs):
+    """
+    The arcs the CuHeAr line list can calibrate. XSPEXTOOL takes the median
+    of every arc it is given, so lamp-off frames or another lamp's would
+    spoil it; when COMPLAMP names the lamps, only the hollow-cathode
+    (CuHeAr) ones are kept and the others set aside. Returns the arcs and
+    notes for the night.
+    """
+    named = [f for f in arcs if f.lamp]
+    if not named:
+        return arcs, []
+    good = [f for f in arcs if f.lamp.upper().replace(" ", "") in ARC_LAMPS
+            or any(k in f.lamp.upper() for k in ARC_LAMPS)]
+    notes = []
+    for f in arcs:
+        if f in good:
+            continue
+        off = f.lamp.lower() in ("none", "off", "")
+        f.kind = "ignored"
+        f.note = ("an arc frame with the lamp off" if off else
+                  f"an arc of the {f.lamp} lamp; TS4's arc line list is the CuHeAr hollow-cathode lamp's")
+    left = [f for f in arcs if f not in good]
+    if left:
+        lamps = sorted({f.lamp for f in left})
+        notes.append(f"{len(left)} arc frames were set aside (lamp {', '.join(lamps)}); "
+                     f"{len(good)} of the CuHeAr hollow-cathode lamp are used.")
+    if not good:
+        notes.append("No arc of the CuHeAr lamp: only sky lines can calibrate the wavelengths.")
+    return good, notes
+
+
+def is_standard(frames, marked):
+    """A telluric standard: a star marked A0V tonight under any of its names, or, with no marks, by name or exposure."""
+    obj = frames[0].object
+    if marked:
+        return star_id(obj) in marked
+    return bool(STANDARD_NAME.match(obj)) or max(f.exptime for f in frames) <= 30
+
+
+def sky_separation(a, b):
+    """Degrees between two sequences' pointings."""
+    r = np.radians
+    c = (np.sin(r(a.dec)) * np.sin(r(b.dec)) + np.cos(r(a.dec)) * np.cos(r(b.dec)) * np.cos(r(a.ra - b.ra)))
+    return float(np.degrees(np.arccos(np.clip(c, -1, 1))))
+
+
+def choose_standard(s, stds):
+    """
+    The standard for target s. Standards within SKY_NEAR degrees on the sky
+    are preferred (all of them when none is); among those, within
+    xtellcor's 0.1 airmass tolerance the nearest in time, otherwise the
+    nearest in airmass. Returns it and a note (or '') when the match is poor
+    in airmass or on the sky.
+    """
+    near = [t for t in stds if sky_separation(s, t) <= SKY_NEAR] or stds
+    ok = [t for t in near if abs(t.airmass - s.airmass) <= 0.1]
+    best = (min(ok, key=lambda t: abs(t.mjd - s.mjd)) if ok else
+            min(near, key=lambda t: abs(t.airmass - s.airmass)))
+    notes = []
+    if abs(best.airmass - s.airmass) > 0.1:
+        notes.append(f"The closest standard in airmass ({best.name}) differs by "
+                     f"{abs(best.airmass - s.airmass):.2f}; xtellcor warns above 0.1.")
+    d = sky_separation(s, best)
+    if d > SKY_NEAR:
+        notes.append(f"{best.name} is {d:.0f} degrees away on the sky.")
+    return best, " ".join(notes)
 
 
 def flat_sanity(on, off):
@@ -352,8 +468,33 @@ def flat_sanity(on, off):
     return warn
 
 
-def organize(raw_dir, out_dir, lookup=True, progress=None):
-    """Read every frame in raw_dir and propose the whole night's plan."""
+def read_standards(path):
+    """
+    A list of standards' B and V, kept by the observer, one star per line:
+    'HD210501  7.74  7.73  [A0V]' (spaces or commas; '#' starts a comment).
+    Returns {star_id: dict(B, V, sptype, simbad="")}.
+    """
+    out = {}
+    with open(path) as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.split("#", 1)[0].replace(",", " ").split()
+            if not line:
+                continue
+            try:
+                b, v = float(line[1]), float(line[2])
+            except (IndexError, ValueError):
+                raise ValueError(f"{path}, line {n}: expected 'STAR B V [TYPE]'") from None
+            out[star_id(line[0])] = dict(B=b, V=v, sptype=line[3] if len(line) > 3 else "A0V",
+                                         simbad="")
+    return out
+
+
+def organize(raw_dir, out_dir, lookup=True, progress=None, standards=None):
+    """
+    Read every frame in raw_dir and propose the whole night's plan. standards,
+    {star_id: dict(B, V, sptype)} (read_standards), gives B and V that are
+    used before, and instead of, SIMBAD.
+    """
     say = progress or (lambda *_: None)
     from triplespec_reducer.frames import find_raw_frames
     from triplespec_reducer.instrument import read_instrfile
@@ -379,10 +520,10 @@ def organize(raw_dir, out_dir, lookup=True, progress=None):
             if f.prefix != main:
                 f.kind, f.note = "ignored", "a lamps-on flat with a different file prefix"
         on = [f for f in on if f.kind == "flat_on"]
-    arcs = [f for f in frames if f.kind == "arc"]
+    arcs, arc_notes = choose_arcs([f for f in frames if f.kind == "arc"])
     objs = [f for f in frames if f.kind == "object"]
     ignored = [f for f in frames if f.kind == "ignored"]
-    warnings = flat_sanity(on, off)
+    warnings = flat_sanity(on, off) + arc_notes
 
     groups = []
     for f in objs:
@@ -390,6 +531,8 @@ def organize(raw_dir, out_dir, lookup=True, progress=None):
             groups[-1].append(f)
         else:
             groups.append([f])
+    # stars marked A0V anywhere tonight; then only they (under any name) are standards
+    marked = {star_id(g[0].object) for g in groups if A0V_MARK.search(g[0].object)}
     used = {}
     seqs = []
     for g in groups:
@@ -403,7 +546,7 @@ def organize(raw_dir, out_dir, lookup=True, progress=None):
         count[base] = count.get(base, 0) + 1
         name = base if totals[base] == 1 else f"{base}_{count[base]}"
         pattern, source, pairs, beams, skipped, notes = analyse_sequence(g)
-        std = bool(STANDARD_NAME.match(g[0].object)) or max(f.exptime for f in g) <= 30
+        std = is_standard(g, marked)
         # Object frames at a second pointing (an offset along a galaxy, say)
         # are another spectrum of another place: they become their own
         # target rather than being averaged into the first.
@@ -446,29 +589,44 @@ def organize(raw_dir, out_dir, lookup=True, progress=None):
     for s in out:
         if s.wavecal_from:
             continue
+        # Short exposures hold too few OH lines: another target's sky, taken
+        # within the hour, or the arcs.
         near = min((x for x in sci if x.exptime >= 60), key=lambda x: abs(x.mjd - s.mjd), default=None)
-        s.wavecal_from = near.wavecal_from if near else "arcs"
+        if near and abs(near.mjd - s.mjd) <= SKY_WINDOW:
+            s.wavecal_from = near.wavecal_from
+        else:
+            s.wavecal_from = "arcs"
+            if not arcs:
+                s.notes.append("No long exposure was taken within the hour and there are no arcs "
+                               "of the CuHeAr lamp: choose the wavelength solution by hand.")
     for s in sci:
         if stds:
-            # Within xtellcor's 0.1 airmass tolerance the nearest in time,
-            # otherwise the nearest in airmass.
-            ok = [t for t in stds if abs(t.airmass - s.airmass) <= 0.1]
-            best = (min(ok, key=lambda t: abs(t.mjd - s.mjd)) if ok else
-                    min(stds, key=lambda t: abs(t.airmass - s.airmass)))
+            best, note = choose_standard(s, stds)
             s.standard = best.name
-            if abs(best.airmass - s.airmass) > 0.1:
-                s.notes.append(f"The closest standard in airmass ({best.name}) differs by "
-                               f"{abs(best.airmass - s.airmass):.2f}; xtellcor warns above 0.1.")
+            if note:
+                s.notes.append(note)
+    given = {star_id(k): v for k, v in (standards or {}).items()}
+    for s in stds:
+        r = given.get(star_id(s.object))
+        if r:
+            s.bmag, s.vmag, s.sptype = r["B"], r["V"], r.get("sptype", "A0V")
+            s.notes.append(f"B and V of {star_id(s.object)} from your list of standards.")
     if lookup:
         for s in stds:
+            if star_id(s.object) in given:
+                continue
             r = lookup_standard(s.object)
-            if r:
+            if isinstance(r, dict):
                 s.bmag, s.vmag, s.sptype = r["B"], r["V"], r["sptype"]
                 if not s.sptype.upper().startswith("A0"):
                     s.notes.append(f"SIMBAD lists {s.object} as {s.sptype}, not A0 V; the Vega "
                                    "model assumes an A0 V star.")
+            elif r == "unreachable":
+                s.notes.append("SIMBAD could not be reached; enter B and V before the telluric step "
+                                   "(or give them in a list of standards).")
             else:
-                s.notes.append("B and V were not found on SIMBAD; enter them before the telluric step.")
+                s.notes.append(f"SIMBAD does not know {star_id(s.object)}; enter B and V before the "
+                               "telluric step.")
     night = Night(raw_dir=os.path.abspath(raw_dir), out_dir=os.path.abspath(out_dir), frames=frames,
                   flats_on=[f.name for f in on], flats_off=[f.name for f in off],
                   arcs=[f.name for f in arcs], ignored=[f.name for f in ignored],

@@ -14,12 +14,20 @@ Every setting defaults to the IDL tool's own default. Where the IDL asks the
 user to pick something -- an aperture position, a continuum window, a
 region to measure the telluric shift on -- a choice is made here, written
 into <source>_log.json with its value, and can be overridden.
+
+In the IDL tool every extraction, combination and correction is set up
+anew, so each target (and each standard) can have its own settings. Here
+the Options are the night's, and a target's `settings` in the plan
+(night.json) override them for that target alone: {"psfradius": 4.0,
+"apradius": 2.0} for one standard, {"scaleorder": 4} for one target.
 """
 
+import functools
 import json
 import os
+import re
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, fields, replace
 
 import numpy as np
 
@@ -90,9 +98,19 @@ class Options:
     combine_apertures: bool = False
     scale_spectra: bool = True          # 'Scale Spectra' (the tutorial scales; IDL leaves it to the user)
     scale_mode: str = "Median"          # XMC_SCALESPEC 'Scale to': Median | Spectrum | None
-    scale_range: tuple = None           # (w0, w1) um; None: the middle 80% of the order
+    scale_range: tuple = None           # (w0, w1) um; None: the middle 80% of the order; 'auto':
+                                        # the longest clear stretch of it (ATRAN), as one would pick
     scale_spectrum: int = None          # for 'Spectrum': the reference, 0-based
     prune: dict = None                  # source -> [dict(order, aperture, remove=[i..], regions=[(w0, w1[, spectra])])]
+    flag_colour: float = 10.0           # not in Spextool: note an exposure whose colour (each order's level
+                                        # against the scale order's) departs from the others' by more (%)
+    drop_colour: float = None           # not in Spextool: leave such exposures out above this (%)
+    leave_out: list = None              # frame numbers whose spectra are not combined (their frames are still
+                                        # extracted, as the sky of their pair): an exposure left out by hand
+    drop_faint: float = None            # not in Spextool: leave out an exposure fainter than the brightest
+                                        # by more than this (%), in the scale order (light lost at the slit)
+    scale_to_brightest: bool = False    # not in Spextool: scale the exposures to the brightest one instead of
+                                        # their median (slit losses and clouds only remove light)
     combine_basic: bool = False         # xcombspec /BASIC header
     # xtellcor
     kernel_order: int = 6               # Pa delta, as the TS4 README advises
@@ -101,6 +119,10 @@ class Options:
     linereg: list = field(default_factory=lambda: [0.997, 1.013])
     tcmethod: str = "Deconvolution"
     propstdunc: bool = True
+    scale_lines: str = "kernel"         # H I line depths: 'kernel' (XTELLCOR's start, every line at the
+                                        # kernel's scale) or 'auto' (Estimate Scale on each line in clear sky)
+    tell_power: object = None           # not in Spextool: the telluric lines raised to a power, for a
+                                        # standard at another airmass: a number, 'airmass' or 'auto'
     units: str = "ergs s-1 cm-2 A-1"
     tension: float = 10.                # not a control in IDL TS4, where it is 10
     telluric_model: bool = False        # XTELLCOR 'Model': also write <source>_tc_modVega.fits
@@ -136,6 +158,53 @@ class Options:
         return cls(normdegree=1)
 
 
+# the settings of each step, for per-target settings and the checks on them
+STEP_FIELDS = {
+    "extract": ("mode", "combine_images", "combimg_stat", "combimg_thresh", "abba2abab",
+                "combimg_subtract_sky", "sky_frames", "flatfield", "errorprop", "ybuffer",
+                "atmosthresh", "psnaps", "psnaps_single", "findmode", "guess", "trace", "psbgsub",
+                "optimal", "psfradius", "medprofile", "ps_orders", "xs_orders", "xsbgsub",
+                "bdpixthresh", "no_wavecal", "apradius", "psbgstart", "psbgwidth", "psbgdeg",
+                "tracestep", "tracesumap", "tracewinthresh", "tracesigthresh", "tracedeg",
+                "xs_positions", "xs_radii", "xs_bg", "xs_bgdeg", "xs_background", "signs",
+                "store_trace", "import_trace"),
+    "combine": ("scaleorder", "statistic", "combthresh", "correct_shapes", "combine_apertures",
+                "scale_spectra", "scale_mode", "scale_range", "scale_spectrum", "combine_basic",
+                "flag_colour", "drop_colour", "drop_faint", "scale_to_brightest", "leave_out"),
+    "telluric": ("kernel_order", "normreg", "normdegree", "linereg", "tcmethod", "propstdunc", "scale_lines",
+                 "tell_power", "units", "tension", "telluric_model", "vshift", "shift_regions", "find_shift"),
+    "merge": ("anchor", "merge_scales", "merge_trims", "merge_regions", "merge_unweighted", "merge_sum"),
+    "clean": ("clean", "clean_method", "sgwin", "sgdeg", "fwhm"),
+}
+# what sets the flux a spectrum is extracted with: a target and its standard should agree
+FLUX_FIELDS = ("mode", "combine_images", "psbgsub", "optimal", "psfradius", "apradius",
+               "medprofile", "psbgstart", "psbgwidth", "psbgdeg")
+
+
+def with_settings(options, settings):
+    """`options` with a target's own settings; unknown names are refused."""
+    if not settings:
+        return options
+    names = {f.name for f in fields(Options)}
+    bad = sorted(set(settings) - names)
+    if bad:
+        raise ValueError(f"Unknown setting(s) {', '.join(bad)}; the names are those of Options.")
+    return replace(options, **settings)
+
+
+def _scoped(method):
+    """Run a per-target step with that target's options (and restore the caller's after)."""
+    @functools.wraps(method)
+    def run(self, source, *args, **kwargs):
+        prev = self._scope
+        self._scope = self.opt(source)
+        try:
+            return method(self, source, *args, **kwargs)
+        finally:
+            self._scope = prev
+    return run
+
+
 def _bg_regions(text):
     out = []
     for part in str(text).split(","):
@@ -154,7 +223,8 @@ class Reducer:
 
     def __init__(self, night, options=None, progress=None, force=False):
         self.n = night
-        self.o = options or Options()
+        self.base = options or Options()
+        self._scope = None
         self.say = progress or (lambda *a: None)
         self.force = force
         os.makedirs(night.cal_dir, exist_ok=True)
@@ -163,6 +233,34 @@ class Reducer:
         self._flat = None
         self._wc = {}
         self._atran = None
+
+    # ------------------------------------------------------------- settings
+    @property
+    def o(self):
+        """The options in force: the current target's while a step runs for it, else the night's."""
+        return self._scope or self.base
+
+    @o.setter
+    def o(self, value):
+        self.base = value
+
+    def opt(self, source):
+        """The options for `source`: the night's, with the target's own settings from the plan."""
+        try:
+            s = self.n.seq(source)
+        except StopIteration:
+            return self.base
+        return with_settings(self.base, getattr(s, "settings", None) or {})
+
+    def flux_mismatch(self, source, standard):
+        """The extraction settings that differ between a target and its standard, as text."""
+        a, b = self.opt(source), self.opt(standard)
+        diff = [f"{k} {getattr(a, k)} / {getattr(b, k)}" for k in FLUX_FIELDS if getattr(a, k) != getattr(b, k)]
+        if not diff:
+            return ""
+        return (f"{source} and its standard {standard} were extracted differently ("
+                + ", ".join(diff) + "): the flux calibration then carries the difference in the "
+                "fraction of light each extraction keeps.")
 
     # ------------------------------------------------------------- helpers
     def log(self, source, step, **entries):
@@ -235,6 +333,7 @@ class Reducer:
         self.log(source, "wavecal", **self.last_log)
         return out
 
+    @_scoped
     def _extract_kwargs(self, source, wcname, single=False):
         o = self.o
         return dict(atran=None if o.no_wavecal else self.atran(), apradius=o.apradius,
@@ -270,6 +369,7 @@ class Reducer:
         return dict(xs_positions=pos, xs_radii=o.xs_radii or [o.apradius] * len(pos),
                     xsbg=_bg_regions(o.xs_bg), xsbgdeg=o.xs_bgdeg, xs_background=o.xs_background)
 
+    @_scoped
     def units(self, source):
         """What one extraction is made from: pairs, single frames, or one combined image."""
         s = self.n.seq(source)
@@ -284,6 +384,7 @@ class Reducer:
             return [("A", [s.frames[0]])]
         return [("A-B", list(p)) for p in s.pairs]
 
+    @_scoped
     def _sky(self, source):
         from triplespec_reducer import combineimgs as CI
         s = self.n.seq(source)
@@ -295,6 +396,7 @@ class Reducer:
                               statistic=o.combimg_stat, thresh=o.combimg_thresh)
         return sky
 
+    @_scoped
     def extract_unit(self, source, k):
         """One unit of units(source): extract it, write its spectra, return a log entry."""
         from triplespec_reducer import combineimgs as CI
@@ -335,6 +437,7 @@ class Reducer:
                      signs=r["signs"].tolist(),
                      written=[os.path.basename(p) for p in r["written"]]), r["written"])
 
+    @_scoped
     def _log_extract(self, source, entries, left_out=()):
         s = self.n.seq(source)
         o = self.o
@@ -344,6 +447,7 @@ class Reducer:
                      xs_background=o.xs_background if s.source == "extended" else None,
                      notes=[f"{' - '.join(fr)} left out: {msg}" for fr, msg in left_out])
 
+    @_scoped
     def _left_out(self, source, refused):
         """
         A pair the IDL tool refuses (an aperture off the slit, overlapping
@@ -358,6 +462,7 @@ class Reducer:
             raise ValueError(f"every unit was refused: {out[0][1]}")
         return out
 
+    @_scoped
     def extract(self, source):
         """
         Every pair (A-B), every frame (A, A-Sky), or one combined image,
@@ -379,6 +484,7 @@ class Reducer:
         self._log_extract(source, entries, self._left_out(source, refused))
         return written
 
+    @_scoped
     def spectra(self, source):
         s = self.n.seq(source)
         if self.o.combine_images and os.path.exists(self.n.path(source, "specall")):
@@ -390,6 +496,7 @@ class Reducer:
                 out.append(p)
         return out
 
+    @_scoped
     def combine(self, source, files=None):
         """XCOMBSPEC on the source's spectra (or on `files`); the loaded stack stays in self.loaded."""
         out = self.n.path(source, "comb")
@@ -398,17 +505,55 @@ class Reducer:
         files = files or self.spectra(source)
         if not files:
             files = self.extract(source)
-        self.say("combine", f"{source}: combining {len(files)} spectra")
         o = self.o
+        notes = []
+        if o.leave_out:
+            out_n = {int(x) for x in o.leave_out}
+            num = lambda f: int(re.search(r"spec(\d+)", os.path.basename(f)).group(1))     # noqa: E731
+            gone = [f for f in files if num(f) in out_n]
+            if gone and len(gone) < len(files):
+                files = [f for f in files if f not in gone]
+                notes.append("left out as asked: " + ", ".join(os.path.basename(f) for f in gone))
+        self.say("combine", f"{source}: combining {len(files)} spectra")
         L = C.load(files, combine_apertures=o.combine_apertures)
+        colours, cnotes = self.exposure_colours(L, files)
+        notes += cnotes
+        if o.drop_colour is not None and len(files) > 2:
+            worst = {i: max(abs(v) for v in c.values()) for i, c in enumerate(colours[1])}
+            drop = [i for i, v in worst.items() if v > o.drop_colour]
+            if drop and len(drop) < len(files) - 1:
+                keep = [f for i, f in enumerate(files) if i not in drop]
+                notes.append("left out for their colour (not in Spextool): " +
+                             ", ".join(os.path.basename(files[i]) for i in drop))
+                files = keep
+                L = C.load(files, combine_apertures=o.combine_apertures)
+        levels = self.exposure_levels(L)
+        if o.drop_faint is not None and len(files) > 1:
+            drop = [i for i, v in enumerate(levels) if v < (1 - o.drop_faint / 100) * np.nanmax(levels)]
+            if drop and len(drop) < len(files):
+                notes.append(f"left out as more than {o.drop_faint:g}% fainter than the brightest exposure "
+                             "(not in Spextool): " + ", ".join(
+                                 f"{os.path.basename(files[i])} ({100 * (levels[i] / np.nanmax(levels) - 1):+.0f}%)"
+                                 for i in drop))
+                files = [f for i, f in enumerate(files) if i not in drop]
+                L = C.load(files, combine_apertures=o.combine_apertures)
+                levels = self.exposure_levels(L)
+        mode, ref = o.scale_mode, o.scale_spectrum
+        if o.scale_to_brightest and len(files) > 1 and np.isfinite(levels).any():
+            mode, ref = "Spectrum", int(np.nanargmax(levels))
+            notes.append(f"scaled to the brightest exposure, {os.path.basename(files[ref])} (not in Spextool)")
         for pr in (o.prune or {}).get(source, []):
             C.prune(L, pr["order"], aperture=pr.get("aperture", 1), remove=pr.get("remove", ()),
                     regions=pr.get("regions", ()))
-        scales, notes = {}, []
+        scales = {}
         for ap in range(1, L["naps"] + 1):
             if o.scale_spectra:
-                sc, mr = C.scale(L, o.scaleorder, aperture=ap, srange=o.scale_range, mode=o.scale_mode,
-                                 spectrum=o.scale_spectrum)
+                srange = o.scale_range
+                if srange == "auto":
+                    srange = self.clear_range(L["ospc"][ap - 1][L["orders"].index(o.scaleorder)][0, 0])
+                    notes.append(f"scaled over {srange[0]:.4f}-{srange[1]:.4f} um" if srange else
+                                 "no clear stretch long enough: scaled over the middle 80% of the order")
+                sc, mr = C.scale(L, o.scaleorder, aperture=ap, srange=srange, mode=mode, spectrum=ref)
                 scales[ap] = sc
             if o.correct_shapes and C.correct_shapes(L, aperture=ap) is False:
                 notes.append(f"aperture {ap}: the spectral shapes were not corrected, as XCOMBSPEC "
@@ -424,10 +569,64 @@ class Reducer:
                                  "look at it, and leave it out if it is not like the others.")
         self.log(source, "combine", files=[os.path.basename(f) for f in files],
                  scaleorder=self.o.scaleorder, scales={k: v.tolist() for k, v in scales.items()},
-                 scale_spectra=o.scale_spectra, scale_mode=o.scale_mode, scale_range=o.scale_range,
-                 scale_spectrum=o.scale_spectrum, prune=(o.prune or {}).get(source, []),
-                 statistic=self.o.statistic, thresh=self.o.combthresh, notes=notes)
+                 scale_spectra=o.scale_spectra, scale_mode=mode, scale_range=o.scale_range,
+                 scale_spectrum=ref, prune=(o.prune or {}).get(source, []),
+                 statistic=self.o.statistic, thresh=self.o.combthresh, colours=colours[1],
+                 colour_spread=colours[0], drop_faint=o.drop_faint, scale_to_brightest=o.scale_to_brightest,
+                 levels=[round(float(v / np.nanmax(levels)), 4) for v in levels] if np.isfinite(levels).any() else [],
+                 notes=notes)
         return out
+
+    def exposure_levels(self, L, aperture=1):
+        """Each exposure's median flux over the middle 80% of the scale order (not in Spextool)."""
+        orders = L["orders"]
+        ref = self.o.scaleorder if self.o.scaleorder in orders else orders[len(orders) // 2]
+        st = L["ospc"][aperture - 1][orders.index(ref)][:, 1, :]
+        n = st.shape[1]
+        with np.errstate(all="ignore"):
+            return np.nanmedian(st[:, int(0.1 * n):int(0.9 * n)], axis=1)
+
+    def exposure_colours(self, L, files, aperture=1):
+        """
+        Not in Spextool: how each exposure's colour departs from the others'.
+
+        For every exposure and order, the median flux over the order's middle
+        80% relative to the median of all exposures, divided by the same ratio
+        in the scale order: 0% when the exposure has the shape of the others.
+        Slit losses that change with seeing and guiding change it; a target
+        or standard whose exposures disagree passes that to its spectrum.
+        Returns ((largest departure %, per order), [per exposure: order -> %]),
+        and notes for departures above Options.flag_colour.
+        """
+        o = self.o
+        orders = L["orders"]
+        ref = o.scaleorder if o.scaleorder in orders else orders[len(orders) // 2]
+        lev = np.full((len(files), len(orders)), np.nan)
+        for j in range(len(orders)):
+            st = L["ospc"][aperture - 1][j][:, 1, :]
+            n = st.shape[1]
+            mid = st[:, int(0.1 * n):int(0.9 * n)]
+            with np.errstate(all="ignore"):
+                lev[:, j] = np.nanmedian(mid, axis=1)
+        with np.errstate(all="ignore"):
+            rel = lev / np.nanmedian(lev, axis=0)
+            col = 100 * (rel / rel[:, [orders.index(ref)]] - 1)
+        per = [{str(orders[j]): (round(float(col[i, j]), 2) if np.isfinite(col[i, j]) else None)
+                for j in range(len(orders))} for i in range(len(files))]
+        spread = {str(orders[j]): round(float(np.nanmax(np.abs(col[:, j]))), 2)
+                  for j in range(len(orders)) if np.isfinite(col[:, j]).any()}
+        notes = []
+        if len(files) > 1 and o.flag_colour is not None:
+            for i, f in enumerate(files):
+                bad = {k: v for k, v in per[i].items() if v is not None and abs(v) > o.flag_colour}
+                if bad:
+                    worst = max(bad, key=lambda k: abs(bad[k]))
+                    notes.append(f"{os.path.basename(f)}: its colour departs from the other exposures' by "
+                                 f"{bad[worst]:+.1f}% in order {worst} (against order {ref}); slit losses or "
+                                 "guiding. Look at it, and leave it out if it is not like the others.")
+        for i, c in enumerate(per):
+            per[i] = {k: v for k, v in c.items() if v is not None}
+        return (spread, per), notes
 
     def shift_regions(self, st):
         """
@@ -459,6 +658,84 @@ class Reducer:
             cands[o] = [r[1] for r in res[:12]]
         return cands
 
+    def clear_range(self, wave, thresh=0.9, smallest=0.1):
+        """
+        The longest stretch of an order's middle 80% where ATRAN stays above
+        `thresh`: the region one would drag over with 's' in XCOMBSPEC to
+        scale on. None when it is shorter than `smallest` of the order.
+        """
+        aw, at = self.atran()
+        w = np.sort(np.asarray(wave, dtype=float)[np.isfinite(wave)])
+        lo, hi = w[0] + 0.1 * (w[-1] - w[0]), w[-1] - 0.1 * (w[-1] - w[0])
+        w = w[(w > lo) & (w < hi)]
+        ok = np.interp(w, aw, at) > thresh
+        best, start = (0, 0), None
+        for i, v in enumerate(np.append(ok, False)):
+            if v and start is None:
+                start = i
+            elif not v and start is not None:
+                if i - start > best[1] - best[0]:
+                    best = (start, i)
+                start = None
+        if best[1] - best[0] < 2 or w[best[1] - 1] - w[best[0]] < smallest * (hi - lo) / 0.8:
+            return None
+        return (float(w[best[0]]), float(w[best[1] - 1]))
+
+    def auto_line_scales(self, st, clear=0.95):
+        """
+        XMC_SCALELINES' Estimate Scale on every H I line whose surroundings
+        the atmosphere leaves clear (the model transmission above `clear`
+        over the line's window and as far again on each side), over a window
+        of 0.25% of the line's wavelength (less where lines crowd). The
+        kernel's own line is left at the kernel's scale. An estimate is kept
+        only when it lies within 0.5-1.5 and makes the telluric spectrum
+        smoother over the window by at least 20%; otherwise the line keeps
+        the kernel's scale. Returns the scales set, per order.
+        """
+        aw, at = self.atran()
+        hl = np.sort(st["hlines"])
+        kern = self.o.linereg
+        done = {}
+
+        def roughness(o, reg):
+            w, _, _, tel = T._interactive_telluric(st, o)
+            z = (w > reg[0]) & (w < reg[1]) & np.isfinite(tel) & (tel > 0)
+            if z.sum() < 8:
+                return None
+            y = np.log(tel[z])
+            x = w[z] - w[z].mean()
+            return float(np.std(y - np.polyval(np.polyfit(x, y, 1), x)))
+
+        for o in st["stdorders"]:
+            cp = st["cpoints"][o]
+            w = st["std"]["spec"][st["stdorders"].index(o), 0]
+            wmin, wmax = np.nanmin(w), np.nanmax(w)
+            for j in range(1, cp.shape[0] - 1):
+                h = float(cp[j, 0])
+                if kern[0] <= h <= kern[1]:
+                    continue
+                others = hl[np.abs(hl - h) > 1e-6]
+                half = min(0.0025 * h, 0.45 * float(np.min(np.abs(others - h))) if others.size else 1.)
+                reg = [h - half, h + half]
+                z = (aw > h - 2 * half) & (aw < h + 2 * half)
+                if reg[0] <= wmin or reg[1] >= wmax or not z.any() or at[z].min() < clear:
+                    continue
+                old = float(cp[j, 1])
+                before = roughness(o, reg)
+                try:
+                    v = T.estimate_scale(st, o, reg)
+                except Exception:                   # noqa: BLE001 - the fit failed: keep the start
+                    v = None
+                v = None if v is None else float(np.atleast_1d(v)[0])
+                after = roughness(o, reg) if v is not None else None
+                if (v is None or not (0.5 <= v <= 1.5) or before is None or after is None
+                        or after > 0.8 * before):
+                    cp[j, 1] = old
+                    continue
+                done[f"{o}/{h:.5f}"] = round(v, 4)
+        return done
+
+    @_scoped
     def telluric(self, source):
         s = self.n.seq(source)
         out = self.n.path(source, "tc")
@@ -484,9 +761,13 @@ class Reducer:
             st["vshift"] = np.float32(o.vshift)                # FLOAT fields in XTELLCOR
         st["tension"] = np.float32(o.tension)
         T.initial_points(st)
+        line_scales = self.auto_line_scales(st) if o.scale_lines == "auto" else None
         T.contellspec(st, units=o.units)
         chosen, notes = {}, []
-        if o.find_shift:
+
+        def find_shifts():
+            if not o.find_shift:
+                return
             cands = {k: [v] for k, v in (o.shift_regions or {}).items()} or self.shift_regions(st)
             for n, order in enumerate(st["objorders"]):
                 for ap in range(1, st["objnaps"] + 1):
@@ -501,6 +782,19 @@ class Reducer:
                             st["shift"][n, ap - 1] = 0.0
                     if not done:
                         notes.append(f"order {order}: no region gave a shift inside +-1.5 px; 0 used")
+
+        find_shifts()
+        powers = self.depth_powers(st, notes) if o.tell_power not in (None, 1, 1.0) else None
+        if powers:
+            notes[:] = [x for x in notes if "no region gave a shift" not in x]
+            find_shifts()                       # the shifts again, on the rescaled correction
+        if abs(float(st["dairmass"])) > 0.1:
+            notes.append(f"the standard is {abs(float(st['dairmass'])):.2f} away in airmass (more than 0.1): "
+                         "expect residual telluric lines; a closer standard, or tell_power, helps")
+        mismatch = self.flux_mismatch(source, std.name)
+        if mismatch:
+            notes.append(mismatch)
+            self.say("telluric", mismatch)
         T.corrected(st, propstdunc=o.propstdunc)
         T.write(out, st, tellpath=tell, std_name=std.object, model=o.telluric_model,
                 vegapath=self.n.path(source, "tc_modVega") if o.telluric_model else None)
@@ -508,7 +802,43 @@ class Reducer:
                  sptype=std.sptype, dairmass=st["dairmass"], vshift=st["vshift"],
                  scale=st["scale"], maxdev=st["maxdev"], rmsdev=st["rmsdev"],
                  kernel_order=o.kernel_order, normreg=o.normreg, normdegree=o.normdegree,
-                 linereg=o.linereg, shifts=chosen, notes=notes)
+                 linereg=o.linereg, shifts=chosen, line_scales=line_scales, tell_power=powers, notes=notes)
+        if powers:
+            from astropy.io import fits as _f
+            for path in (out, tell):
+                if os.path.exists(path):
+                    with _f.open(path, mode="update") as h:
+                        for order, b in powers.items():
+                            h[0].header[f"TPOW{order:02d}"] = (b["beta"], "telluric depth power (not Spextool)")
+        return out
+
+    def depth_powers(self, st, notes):
+        """
+        Not in Spextool: each order's telluric absorption raised to a power
+        (Options.tell_power: a number, 'airmass' for X_target / X_standard, or
+        'auto', the power leaving the target smoothest in absorbing regions).
+        Applied to st['tellspec']; returns order -> dict(beta, rms, rms_before).
+        """
+        o = self.o
+        out, betas = {}, {}
+        for order in st["objorders"]:
+            if o.tell_power == "auto":
+                r = T.best_depth_power(st, order)
+                if r is None:
+                    continue
+                b, rb, r1 = r
+                if rb > 0.97 * r1:              # less than 3% better: not worth changing
+                    continue
+                out[order] = dict(beta=b, rms=round(rb, 5), rms_before=round(r1, 5))
+            else:
+                b = (float(st["objairmass"]) / float(st["stdairmass"]) if o.tell_power == "airmass"
+                     else float(o.tell_power))
+                out[order] = dict(beta=round(b, 3))
+            betas[order] = out[order]["beta"]
+        if betas:
+            T.apply_depth_power(st, betas)
+            notes.append("telluric depth power (not in Spextool): " +
+                         ", ".join(f"order {k} {v['beta']:.3f}" for k, v in out.items()))
         return out
 
     def _shifts(self, st, getshift, source):
@@ -540,6 +870,9 @@ class Reducer:
         T.write_basic(out, st, std_name=os.path.basename(sp))
         if st.get("airmass_warning"):
             notes.append("the standard and the target differ by more than 0.1 in airmass")
+        mismatch = self.flux_mismatch(source, std.name)
+        if mismatch:
+            notes.append(mismatch)
         self.log(source, "telluric", route="xtellcor_basic", standard=std.name, temp=b.get("temp"),
                  restore=b.get("restore", True), vmag=std.vmag, shifts=chosen, notes=notes)
         return out
@@ -556,6 +889,7 @@ class Reducer:
         self.log(source, "telluric", route="xtellcor_finish", telluric_file=tellfile, shifts=chosen, notes=notes)
         return out
 
+    @_scoped
     def merge(self, source):
         out = self.n.path(source, "merged")
         if os.path.exists(out) and not self.force:
@@ -582,6 +916,7 @@ class Reducer:
                      sequence=done, scales=used)
         return results[0]
 
+    @_scoped
     def clean(self, source):
         out = self.n.path(source, "clean")
         mp = self.merge(source)

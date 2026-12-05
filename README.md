@@ -28,6 +28,13 @@ tests show **every product identical, bit for bit**. Around the numbers, it adds
   headers; ABBA and object–sky nods are paired; a wavelength solution and a telluric standard are proposed for
   every target, with B and V from SIMBAD. Nothing is typed as a frame number, and everything can be changed.
 * **One button reduces the night**, in parallel, or each step can be run and inspected on its own.
+* **A quick look at the telescope**: in the night's folder, `tsr list` shows the sources from their
+  headers and `tsr quick` (or `tsr quick --target HD196426`, by its OBJECT name) reduces them with no
+  questions, and writes a picture of every spectrum and a summary of what to check: the standard's distance
+  in airmass and time, exposures that disagree, the signal-to-noise. `--watch` follows the night as it is taken.
+  Each look is saved in a folder of its own inside the night's folder (`tsr_quick/<date>_<time>_<targets>/`),
+  never read back as data. Any choice of a detailed reduction can be given too (the standard or its visit,
+  exposures to leave out, the extraction, the scale order), and the quick look then gives its spectrum.
 * **Every file is `<source>_<step>.fits`**, in Spextool's own format: give a source name and every product,
   and the log of every step, is found.
 
@@ -85,6 +92,10 @@ tsr organize /path/to/raw/2025-11-02 reduced/2025-11-02     # read the night, wr
 tsr reduce   reduced/2025-11-02                              # every science target and its standard
 tsr reduce   reduced/2025-11-02 NGC134                       # just one
 tsr products reduced/2025-11-02 NGC134                       # every file made for it
+cd /path/to/raw/2025-11-02 && tsr list                     # the sources here, from the headers
+tsr quick --target NGC134 --standard HIP2731                 # quick look at one, by OBJECT name
+tsr quick --water auto                                       # the whole night, with the telluric depth correction
+tsr quick --watch                                            # the whole night, as it is taken
 ```
 
 **Python**:

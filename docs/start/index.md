@@ -6,7 +6,7 @@ application first: it reads a night's headers, proposes the reduction plan, and 
 the seven steps of the reduction, each explained as it runs.
 
 ::::{cards}
-:columns: 3
+:columns: 2
 
 :::{linkcard} Installation
 :link: install
@@ -28,6 +28,13 @@ Flats, arcs, nodded targets and A0 V standards: what each frame is for.
 
 A whole night reduced with one button, or step by step.
 :::
+
+:::{linkcard} Every step
+:link: workflow
+:icon: list
+
+What runs on its own, and when a person should step in.
+:::
 ::::
 
 ```{toctree}
@@ -36,4 +43,5 @@ A whole night reduced with one button, or step by step.
 install
 data
 quickstart
+workflow
 ```
